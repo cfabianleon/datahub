@@ -7,6 +7,7 @@ import requests
 from click.testing import CliRunner
 
 from datahub.cli.platform_instance_cli import platform_instance
+from datahub.configuration.common import OperationalError
 from datahub.emitter.mcp import MetadataChangeProposalWrapper
 from datahub.ingestion.connection_registry.namespace import (
     NORMALIZER_VERSION,
@@ -56,6 +57,7 @@ class _FakeGraph:
         self.stored: Dict[str, DataPlatformConnectionInfoClass] = {}
         self.written: List[MetadataChangeProposalWrapper] = []
         self.removed: Dict[str, bool] = {}
+        self.refuse_writes = False
         self.snapshot: Optional[Dict[str, Any]] = {
             "normalizerVersion": NORMALIZER_VERSION,
             "entries": [],
@@ -93,16 +95,27 @@ class _FakeGraph:
     def get_aspect_with_version(
         self, entity_urn: str, aspect_type: Type[DataPlatformConnectionInfoClass]
     ) -> Tuple[Optional[DataPlatformConnectionInfoClass], str]:
-        return self.stored.get(entity_urn), "1"
+        info = self.stored.get(entity_urn)
+        return info, "1" if info is not None else "-1"
 
     def emit_mcp(self, mcp: MetadataChangeProposalWrapper, **kwargs: Any) -> None:
         assert mcp.entityUrn is not None
+        if self.refuse_writes:
+            raise OperationalError("refused", {"status": 422})
+        self.written.append(mcp)
+        if isinstance(mcp.aspect, StatusClass):
+            self.removed[mcp.entityUrn] = mcp.aspect.removed
+            return
         assert isinstance(mcp.aspect, DataPlatformConnectionInfoClass)
         self.stored[mcp.entityUrn] = mcp.aspect
-        self.written.append(mcp)
+        self.removed.setdefault(mcp.entityUrn, False)
 
     def is_version_conflict(self, error: Exception) -> bool:
         return False
+
+    def hard_delete_entity(self, urn: str) -> None:
+        del self.stored[urn]
+        del self.removed[urn]
 
     def get_platform_instance_snapshot(
         self, platforms: Optional[List[str]] = None
@@ -440,3 +453,89 @@ def test_graph_raises_on_another_bad_request() -> None:
 
     with pytest.raises(requests.HTTPError):
         DataHubGraph.get_platform_instance_claims(graph)
+
+
+_SERVER = "pg.internal:5432"
+_BALANCER = "pg-lb.prod:5432"
+
+
+def _alias(graph: _FakeGraph, *args: str) -> Any:
+    return _run(graph, "alias", *args, "--platform", "postgres")
+
+
+def test_alias_points_every_extra_address_at_the_claimed_server() -> None:
+    graph = _FakeGraph()
+    graph.add(_info(_SERVER, "orders_prod"))
+
+    for address in (_BALANCER, "pg-ro.prod:5432"):
+        result = _alias(
+            graph, "add", address, "--to", f"jdbc:postgresql://{_SERVER}/app"
+        )
+        assert result.exit_code == 0, result.output
+        stored = graph.stored[_key(address).urn]
+        assert stored.aliasOf == _key(_SERVER).urn
+        assert stored.instance is None
+        assert stored.origin == DataPlatformConnectionClaimOriginClass.MANUAL
+
+    [row] = [
+        r
+        for r in json.loads(_run(graph, "list", "--format", "json").output)
+        if r["namespace"] == f"postgres://{_BALANCER}"
+    ]
+    assert row["alias_of"] == _key(_SERVER).urn
+
+
+def test_alias_needs_a_claimed_server_that_is_not_an_alias() -> None:
+    graph = _FakeGraph()
+    assert _alias(graph, "add", _BALANCER, "--to", _SERVER).exit_code == 1
+
+    graph.add(_info(_SERVER, "orders_prod"))
+    assert _alias(graph, "add", _BALANCER, "--to", _SERVER).exit_code == 0
+    assert _alias(graph, "add", "pg-ro.prod", "--to", _BALANCER).exit_code == 1
+    assert _alias(graph, "add", _SERVER, "--to", "PG.internal").exit_code == 1
+
+
+def test_alias_never_replaces_a_connector_claim() -> None:
+    graph = _FakeGraph()
+    graph.add(_info(_SERVER, "orders_prod"))
+    graph.add(_info(_BALANCER, "other_prod"))
+
+    assert _alias(graph, "add", _BALANCER, "--to", _SERVER).exit_code == 1
+    assert graph.stored[_key(_BALANCER).urn].aliasOf is None
+
+
+def test_alias_reports_a_write_datahub_refuses() -> None:
+    graph = _FakeGraph()
+    graph.add(_info(_SERVER, "orders_prod"))
+    graph.refuse_writes = True
+
+    result = _alias(graph, "add", _BALANCER, "--to", _SERVER)
+
+    assert result.exit_code == 1
+    assert "refused" in result.output
+
+
+def test_remove_deletes_aliases_only() -> None:
+    graph = _FakeGraph()
+    graph.add(_info(_SERVER, "orders_prod"))
+    _alias(graph, "add", _BALANCER, "--to", _SERVER)
+
+    assert _alias(graph, "remove", _SERVER).exit_code == 1
+    assert _alias(graph, "remove", _BALANCER).exit_code == 0
+    assert _key(_BALANCER).urn not in graph.stored
+    assert _key(_SERVER).urn in graph.stored
+
+
+def test_resolve_explains_an_alias_whose_server_resolves_to_nothing() -> None:
+    graph = _FakeGraph()
+    graph.add(_info(_SERVER, "orders_prod"), in_snapshot=False)
+    _alias(graph, "add", _BALANCER, "--to", _SERVER)
+
+    resolution = json.loads(
+        _run(
+            graph, "resolve", _BALANCER, "--platform", "postgres", "--format", "json"
+        ).output
+    )
+
+    assert resolution["claim"]["alias_of"] == _key(_SERVER).urn
+    assert "alias of" in resolution["verdict"]
