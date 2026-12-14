@@ -216,8 +216,8 @@ def _verdict(
     if claim is not None and claim.alias_of:
         return (
             f"This address is an alias of {claim.alias_of}, which resolves to nothing: "
-            "that claim is missing or soft-deleted, or GMS has not refreshed its claim "
-            "cache yet."
+            "that claim is missing or soft-deleted, recipes disagree on its platform "
+            "instance, or GMS has not refreshed its claim cache yet."
         )
     if claim is not None:
         return (

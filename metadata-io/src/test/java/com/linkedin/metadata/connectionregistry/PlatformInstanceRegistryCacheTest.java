@@ -321,6 +321,18 @@ public class PlatformInstanceRegistryCacheTest {
     assertEquals(resolved.get(3).getState(), "RETIRED");
   }
 
+  @Test
+  public void testAnAliasOfAConflictedClaimIsConflicted() {
+    Urn disputed = connection('1');
+    List<Claim> resolved =
+        PlatformInstanceRegistryCache.resolveAliases(
+            List.of(
+                claim(disputed, "snowflake", "prod_a", null).toBuilder().conflicted(true).build(),
+                claim(connection('2'), "snowflake", null, disputed)));
+
+    assertTrue(resolved.get(1).isConflicted());
+  }
+
   private static Urn connection(char id) {
     return UrnUtils.getUrn("urn:li:dataPlatformConnection:" + String.valueOf(id).repeat(64));
   }

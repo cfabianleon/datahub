@@ -245,12 +245,14 @@ public class PlatformInstanceRegistryCache implements AutoCloseable {
         continue;
       }
       // The state too: consumers read a retired claim with no instance as withdrawn, and an
-      // alias must resolve exactly as its target does, whatever its own state.
+      // alias must resolve exactly as its target does, whatever its own state. So does a
+      // conflict: an alias of a server its recipes disagree on must not resolve either.
       resolved.add(
           claim.toBuilder()
               .instance(target.getInstance())
               .env(target.getEnv())
               .state(target.getState())
+              .conflicted(target.isConflicted())
               .build());
     }
     return List.copyOf(resolved);
