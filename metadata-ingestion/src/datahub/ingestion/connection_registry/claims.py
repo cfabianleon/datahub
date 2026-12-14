@@ -1032,6 +1032,49 @@ def _release_unpresented(
             _record_failure(report, f"retiring {urn}: {e}", e)
 
 
+def _without_pipeline(
+    existing: DataPlatformConnectionInfoClass, pipeline_name: str
+) -> Optional[DataPlatformConnectionInfoClass]:
+    """The claim once ``pipeline_name`` stops presenting it; None if it is not listed."""
+    if not _is_listed(existing, pipeline_name):
+        return None
+    released = DataPlatformConnectionInfoClass.from_obj(existing.to_obj())
+    released.claimedBy = [p for p in existing.claimedBy if p != pipeline_name]
+    # A pipeline that stops presenting the connection no longer disagrees with it.
+    released.conflicts = [c for c in existing.conflicts if c.pipeline != pipeline_name]
+    # A manual claim stays active when the connectors that confirmed it move on:
+    # a retired claim can be taken over at any precedence, which would undo a
+    # decision made by hand.
+    if (
+        not released.claimedBy
+        and existing.origin != DataPlatformConnectionClaimOriginClass.MANUAL
+    ):
+        released.state = DataPlatformConnectionClaimStateClass.RETIRED
+    return _settle(released, existing)
+
+
+def release_pipeline_claim(
+    graph: ClaimsGraph, urn: str, pipeline_name: str
+) -> Optional[DataPlatformConnectionInfoClass]:
+    """Removes ``pipeline_name`` from one claim, as that pipeline's own run does when it
+    stops presenting the connection. For a recipe that was deleted without a last run,
+    which would otherwise keep a conflict, or a claim, on the server for good.
+
+    Returns the claim written, or None when the pipeline is not on the claim. Raises
+    OperationalError when DataHub refuses the write.
+    """
+    result = _write_versioned(
+        graph,
+        urn,
+        lambda existing: (
+            _without_pipeline(existing, pipeline_name) if existing else None
+        ),
+    )
+    if result.error is not None:
+        raise result.error
+    return result.written
+
+
 def _release_one(
     graph: ClaimsGraph,
     urn: str,
@@ -1046,28 +1089,12 @@ def _release_one(
     ) -> Optional[DataPlatformConnectionInfoClass]:
         nonlocal namespace
         # The registry cache can lag behind the claim, so re-check what it says.
-        if (
-            existing is None
-            or (platforms is not None and existing.platform not in platforms)
-            or not _is_listed(existing, pipeline_name)
+        if existing is None or (
+            platforms is not None and existing.platform not in platforms
         ):
             return None
         namespace = existing.connectionNamespace
-        released = DataPlatformConnectionInfoClass.from_obj(existing.to_obj())
-        released.claimedBy = [p for p in existing.claimedBy if p != pipeline_name]
-        # A pipeline that stops presenting the connection no longer disagrees with it.
-        released.conflicts = [
-            c for c in existing.conflicts if c.pipeline != pipeline_name
-        ]
-        # A manual claim stays active when the connectors that confirmed it move on:
-        # a retired claim can be taken over at any precedence, which would undo a
-        # decision made by hand.
-        if (
-            not released.claimedBy
-            and existing.origin != DataPlatformConnectionClaimOriginClass.MANUAL
-        ):
-            released.state = DataPlatformConnectionClaimStateClass.RETIRED
-        return _settle(released, existing)
+        return _without_pipeline(existing, pipeline_name)
 
     result = _write_versioned(graph, urn, build)
     released = result.written
