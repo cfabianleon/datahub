@@ -949,7 +949,8 @@ def _withdraw_instance(
         drop_out = False
         withdrew = False
         conflicted.clear()
-        if existing is None:
+        if existing is None or existing.aliasOf:
+            # An alias belongs to whoever made it: a recipe neither joins nor withdraws it.
             return None
         if existing.instance is None:
             # The claim already says no instance; this pipeline agrees with it and is
