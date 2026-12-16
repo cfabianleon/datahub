@@ -556,3 +556,86 @@ def test_list_shows_an_alias_of_a_conflicted_server_as_conflicted() -> None:
         f"postgres://{_SERVER}",
         f"postgres://{_BALANCER}",
     }
+
+
+def _claim(graph: _FakeGraph, *args: str) -> Any:
+    return _run(graph, *args, "--platform", "postgres")
+
+
+def _orders_prod() -> str:
+    return "urn:li:dataPlatformInstance:(urn:li:dataPlatform:postgres,orders_prod)"
+
+
+def test_claim_makes_a_manual_claim_for_a_server_no_recipe_claims() -> None:
+    graph = _FakeGraph()
+
+    result = _claim(
+        graph, "claim", _SERVER, "--instance", "orders_prod", "--env", "prod"
+    )
+
+    assert result.exit_code == 0, result.output
+    stored = graph.stored[_key(_SERVER).urn]
+    assert stored.origin == DataPlatformConnectionClaimOriginClass.MANUAL
+    assert stored.instance == _orders_prod()
+    assert stored.env == "PROD"
+    assert stored.claimedBy == []
+
+
+def test_claim_overrides_a_conflicted_claim_and_unclaim_hands_it_back() -> None:
+    graph = _FakeGraph()
+    graph.add(_conflicted(_SERVER))
+
+    assert _claim(graph, "claim", _SERVER, "--instance", "orders_prod").exit_code == 0
+    manual = graph.stored[_key(_SERVER).urn]
+    assert manual.origin == DataPlatformConnectionClaimOriginClass.MANUAL
+    assert manual.claimedBy == ["pipeline-a"]
+    assert [c.pipeline for c in manual.conflicts] == ["pipeline-adhoc"]
+
+    result = _claim(graph, "unclaim", _SERVER)
+
+    assert result.exit_code == 0, result.output
+    handed_back = graph.stored[_key(_SERVER).urn]
+    assert handed_back.origin == DataPlatformConnectionClaimOriginClass.CONNECTOR
+    assert handed_back.claimedBy == ["pipeline-a"]
+    assert [c.pipeline for c in handed_back.conflicts] == ["pipeline-adhoc"]
+    assert "disagree" in result.output
+
+
+def test_claim_for_another_instance_lists_the_recipes_as_conflicts() -> None:
+    graph = _FakeGraph()
+    graph.add(_info(_SERVER, "orders_prod", claimed_by=["pipeline-a"]))
+
+    assert _claim(graph, "claim", _SERVER, "--no-instance").exit_code == 0
+
+    stored = graph.stored[_key(_SERVER).urn]
+    assert stored.instance is None
+    assert stored.claimedBy == []
+    assert [(c.pipeline, c.instance) for c in stored.conflicts] == [
+        ("pipeline-a", _orders_prod())
+    ]
+    assert stored.fingerprints == []
+
+
+def test_claim_refuses_to_replace_a_manual_claim_or_an_alias() -> None:
+    graph = _FakeGraph()
+    graph.add(_info(_SERVER, "orders_prod"))
+    _alias(graph, "add", _BALANCER, "--to", _SERVER)
+    assert _claim(graph, "claim", _BALANCER, "--instance", "x").exit_code == 1
+
+    assert _claim(graph, "claim", _SERVER, "--instance", "orders_prod").exit_code == 0
+    assert _claim(graph, "claim", _SERVER, "--instance", "other").exit_code == 1
+    assert graph.stored[_key(_SERVER).urn].instance == _orders_prod()
+    assert (
+        _run(graph, "claim", _SERVER, "--no-instance", "--instance", "x").exit_code == 2
+    )
+
+
+def test_unclaim_removes_only_manual_claims() -> None:
+    graph = _FakeGraph()
+    graph.add(_info(_SERVER, "orders_prod"))
+    assert _claim(graph, "unclaim", _SERVER).exit_code == 1
+    assert _key(_SERVER).urn in graph.stored
+
+    _claim(graph, "claim", _BALANCER, "--instance", "lb_prod")
+    assert _claim(graph, "unclaim", _BALANCER).exit_code == 0
+    assert _key(_BALANCER).urn not in graph.stored

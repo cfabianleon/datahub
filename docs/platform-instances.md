@@ -325,6 +325,20 @@ When `resolve` reports that an address is not claimed, compare its namespace wit
 producer usually reaches the same server under another host name or port. See
 [the CLI reference](./cli.md#platform-instance).
 
+### Manual claims
+
+An admin can claim a server by hand, for a connector that cannot reach DataHub or for a server
+whose recipes disagree on the instance when you know which one is right:
+
+```shell
+datahub platform-instance claim pg.internal --platform postgres --instance orders_prod
+```
+
+A manual claim outranks recipes and resolves even while they disagree. Recipes that reach the
+server stay listed on it, so `datahub platform-instance unclaim <address>` hands the claim back to
+those that use its instance. Use `--no-instance` to state that the server's datasets have no
+platform instance.
+
 ### Aliases: one server, several addresses
 
 A consumer can reach a server through an address no recipe uses, for example Spark connecting

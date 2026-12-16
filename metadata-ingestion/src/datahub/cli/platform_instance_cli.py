@@ -1,6 +1,6 @@
 """Inspect the platform instance registry: the connections connectors claimed, and the
 instance a consumer (Spark, Tableau, LookML, ...) resolves for an address. Also removes
-a pipeline from a claim when its recipe is gone."""
+a pipeline from a claim when its recipe is gone, and lets an admin claim a server."""
 
 import json
 from dataclasses import asdict, dataclass, field, replace
@@ -9,6 +9,7 @@ from typing import Callable, Dict, List, Optional
 import click
 
 from datahub.configuration.common import OperationalError
+from datahub.emitter.mce_builder import make_dataplatform_instance_urn
 from datahub.emitter.mcp import MetadataChangeProposalWrapper
 from datahub.emitter.rest_emitter import EmitMode
 from datahub.ingestion.connection_registry.claims import (
@@ -30,6 +31,8 @@ from datahub.ingestion.graph.client import (
 from datahub.ingestion.graph.config import ClientMode
 from datahub.metadata.schema_classes import (
     DataPlatformConnectionClaimOriginClass,
+    DataPlatformConnectionClaimStateClass,
+    DataPlatformConnectionConflictClass,
     DataPlatformConnectionInfoClass,
     StatusClass,
 )
@@ -613,7 +616,7 @@ def alias() -> None:
 @upgrade.check_upgrade
 def alias_add_command(address: str, target: str, platform: Optional[str]) -> None:
     """Make ADDRESS an alias of the server claimed at --to."""
-    _run_alias(lambda graph: add_alias(graph, address, target, platform))
+    _run_write(lambda graph: add_alias(graph, address, target, platform))
 
 
 @alias.command("remove")
@@ -625,14 +628,14 @@ def alias_add_command(address: str, target: str, platform: Optional[str]) -> Non
 @upgrade.check_upgrade
 def alias_remove_command(address: str, platform: Optional[str]) -> None:
     """Remove the alias at ADDRESS. Claims made by connectors are left alone."""
-    _run_alias(lambda graph: remove_alias(graph, address, platform))
+    _run_write(lambda graph: remove_alias(graph, address, platform))
 
 
-def _run_alias(action: Callable[[DataHubGraph], str]) -> None:
+def _run_write(action: Callable[[DataHubGraph], str]) -> None:
     graph = get_default_graph(ClientMode.CLI)
     try:
         message = action(graph)
-    except AliasError as e:
+    except (AliasError, ClaimError) as e:
         click.secho(str(e), fg="red")
         raise SystemExit(1) from e
     click.echo(message)
@@ -640,3 +643,277 @@ def _run_alias(action: Callable[[DataHubGraph], str]) -> None:
         "Consumers see the change once GMS refreshes its claim cache; check with "
         "`datahub platform-instance resolve`."
     )
+
+
+class ClaimError(Exception):
+    """A manual claim that cannot be made or removed; the message says why."""
+
+
+def _describe_instance(instance_urn: Optional[str]) -> str:
+    return _instance_id(instance_urn) or "no instance"
+
+
+def _manual_claim(
+    key: ConnectionKey,
+    instance_urn: Optional[str],
+    env: Optional[str],
+    existing: Optional[DataPlatformConnectionInfoClass],
+) -> DataPlatformConnectionInfoClass:
+    """The manual claim for INSTANCE_URN. The pipelines on a claim it replaces are kept:
+    those that use INSTANCE_URN stay claimants and the others become conflicts. A manual
+    claim resolves either way, but `unclaim` hands the claim back to those pipelines."""
+    claimed_by: List[str] = []
+    conflicts: List[DataPlatformConnectionConflictClass] = []
+    fingerprints: List[str] = []
+    if existing is not None:
+        same_instance = existing.instance == instance_urn
+        for holder in existing.claimedBy:
+            if same_instance:
+                claimed_by.append(holder)
+            else:
+                conflicts.append(
+                    DataPlatformConnectionConflictClass(
+                        pipeline=holder, instance=existing.instance
+                    )
+                )
+        for conflict in existing.conflicts:
+            if conflict.instance == instance_urn:
+                claimed_by.append(conflict.pipeline)
+            else:
+                conflicts.append(conflict)
+        if same_instance:
+            fingerprints = list(existing.fingerprints)
+            if env is None:
+                env = existing.env
+    return DataPlatformConnectionInfoClass(
+        platform=key.platform_urn,
+        connectionNamespace=key.namespace,
+        instance=instance_urn,
+        env=env,
+        claimedBy=sorted(set(claimed_by)),
+        conflicts=conflicts,
+        origin=DataPlatformConnectionClaimOriginClass.MANUAL,
+        state=DataPlatformConnectionClaimStateClass.ACTIVE,
+        fingerprints=fingerprints,
+        normalizerVersion=NORMALIZER_VERSION,
+    )
+
+
+def claim_server(
+    graph: DataHubGraph,
+    address: str,
+    instance: Optional[str],
+    env: Optional[str],
+    platform: Optional[str],
+) -> str:
+    """Claims ADDRESS manually for INSTANCE (None: no instance). Returns what changed."""
+    key = make_connection_key(address, platform)
+    if key is None:
+        # The address is not echoed: a JDBC URL may carry credentials.
+        raise ClaimError(
+            "No connection key can be built from this address. Pass --platform for a "
+            "bare host."
+        )
+    instance_urn = (
+        make_dataplatform_instance_urn(key.platform, instance) if instance else None
+    )
+    env = env.upper() if env else None
+    existing, version = graph.get_aspect_with_version(
+        key.urn, DataPlatformConnectionInfoClass
+    )
+    status = graph.get_aspect(key.urn, StatusClass)
+    restoring = status is not None and status.removed
+    if existing is not None:
+        if existing.aliasOf:
+            raise ClaimError(
+                f"{key.namespace} is an alias of {existing.aliasOf}. Remove the alias "
+                "first with `datahub platform-instance alias remove`."
+            )
+        manual = (
+            existing.origin == DataPlatformConnectionClaimOriginClass.MANUAL
+            and existing.state == DataPlatformConnectionClaimStateClass.ACTIVE
+        )
+        if manual:
+            if existing.instance != instance_urn or (env and env != existing.env):
+                # DataHub refuses to replace a manual claim with another one in place.
+                raise ClaimError(
+                    f"{key.namespace} already has a manual claim for "
+                    f"{_describe_instance(existing.instance)} (env {existing.env}). Run "
+                    "`datahub platform-instance unclaim` first."
+                )
+            if not restoring:
+                return (
+                    f"{key.namespace} already has a manual claim for "
+                    f"{_describe_instance(instance_urn)}."
+                )
+
+    claim = _manual_claim(key, instance_urn, env, existing)
+    mcp = MetadataChangeProposalWrapper(entityUrn=key.urn, aspect=claim)
+    # Refuses the write if a recipe changed the claim since it was read above.
+    mcp.headers = {"If-Version-Match": version}
+    try:
+        graph.emit_mcp(mcp, emit_mode=EmitMode.SYNC_PRIMARY)
+        if restoring:
+            graph.emit_mcp(
+                MetadataChangeProposalWrapper(
+                    entityUrn=key.urn, aspect=StatusClass(removed=False)
+                ),
+                emit_mode=EmitMode.SYNC_PRIMARY,
+            )
+    except OperationalError as e:
+        raise ClaimError(f"DataHub refused the claim: {e}") from e
+
+    lines = [
+        f"{key.namespace} is now claimed manually for "
+        f"{_describe_instance(instance_urn)}."
+    ]
+    if existing is not None and existing.origin != claim.origin:
+        lines.append(
+            f"It replaces the claim {', '.join(existing.claimedBy) or existing.origin} "
+            f"made for {_describe_instance(existing.instance)}. Recipes can no longer "
+            "change it; `unclaim` hands it back to them."
+        )
+    if claim.conflicts:
+        others = ", ".join(
+            f"{c.pipeline} uses {_describe_instance(c.instance)}"
+            for c in claim.conflicts
+        )
+        lines.append(
+            f"Recipes that use another instance: {others}. Consumers resolve the "
+            "manual claim anyway."
+        )
+    return "\n".join(lines)
+
+
+def unclaim_server(graph: DataHubGraph, address: str, platform: Optional[str]) -> str:
+    """Removes the manual claim at ADDRESS. Returns what changed."""
+    key = make_connection_key(address, platform)
+    if key is None:
+        raise ClaimError(
+            "No connection key can be built from this address. Pass --platform for a "
+            "bare host."
+        )
+    existing, version = graph.get_aspect_with_version(
+        key.urn, DataPlatformConnectionInfoClass
+    )
+    if existing is None:
+        raise ClaimError(f"{key.namespace} has no claim.")
+    if existing.aliasOf:
+        raise ClaimError(
+            f"{key.namespace} is an alias; remove it with "
+            "`datahub platform-instance alias remove`."
+        )
+    if existing.origin != DataPlatformConnectionClaimOriginClass.MANUAL:
+        raise ClaimError(
+            f"{key.namespace} is claimed by {', '.join(existing.claimedBy) or existing.origin}"
+            ", not manually. Use `datahub platform-instance release` to take a pipeline "
+            "off it."
+        )
+    # The claim cannot be lowered or retired in place: DataHub refuses a write that lowers
+    # a claim's precedence, and a retired manual claim would block every recipe. So it is
+    # deleted, and written back as the claim of the recipes that agree with it.
+    graph.hard_delete_entity(key.urn)
+    if not existing.claimedBy:
+        aliases = [
+            c.urn
+            for c in graph.get_platform_instance_claims(include_soft_deleted=True) or []
+            if c.info.aliasOf == key.urn
+        ]
+        lines = [
+            f"Removed the manual claim of {key.namespace}. The next recipe that reaches "
+            "the server with an instance claims it."
+        ]
+        if aliases:
+            lines.append(
+                f"{len(aliases)} alias(es) of it resolve to nothing until then."
+            )
+        return "\n".join(lines)
+
+    handed_back = DataPlatformConnectionInfoClass(
+        platform=existing.platform,
+        connectionNamespace=existing.connectionNamespace,
+        instance=existing.instance,
+        env=existing.env,
+        claimedBy=list(existing.claimedBy),
+        conflicts=list(existing.conflicts),
+        origin=DataPlatformConnectionClaimOriginClass.CONNECTOR,
+        state=DataPlatformConnectionClaimStateClass.ACTIVE,
+        fingerprints=list(existing.fingerprints),
+        normalizerVersion=existing.normalizerVersion,
+    )
+    mcp = MetadataChangeProposalWrapper(entityUrn=key.urn, aspect=handed_back)
+    # Only if no recipe claimed the address since it was deleted above.
+    mcp.headers = {"If-Version-Match": "-1"}
+    pipelines = ", ".join(existing.claimedBy)
+    try:
+        graph.emit_mcp(mcp, emit_mode=EmitMode.SYNC_PRIMARY)
+    except OperationalError as e:
+        raise ClaimError(
+            f"Removed the manual claim of {key.namespace}, but DataHub refused to hand "
+            f"it back to {pipelines}: {e}. Their next runs claim it again."
+        ) from e
+    lines = [
+        f"Removed the manual claim of {key.namespace}. It is the claim of {pipelines} "
+        f"again, for {_describe_instance(existing.instance)}."
+    ]
+    if is_conflicted(handed_back):
+        others = ", ".join(
+            f"{c.pipeline} uses {_describe_instance(c.instance)}"
+            for c in handed_back.conflicts
+        )
+        lines.append(
+            f"Recipes disagree on the platform instance ({others}), so consumers do not "
+            "resolve the server until they agree."
+        )
+    return "\n".join(lines)
+
+
+@platform_instance.command("claim")
+@click.argument("address")
+@click.option("--instance", help="Platform instance the server's datasets use.")
+@click.option(
+    "--no-instance",
+    is_flag=True,
+    help="State that the server's datasets have no platform instance.",
+)
+@click.option(
+    "--env",
+    help="Env for consumers whose env is only a default, e.g. PROD. Optional.",
+)
+@click.option(
+    "--platform",
+    help="DataHub platform of the address, e.g. postgres. Needed for a bare host.",
+)
+@upgrade.check_upgrade
+def claim_command(
+    address: str,
+    instance: Optional[str],
+    no_instance: bool,
+    env: Optional[str],
+    platform: Optional[str],
+) -> None:
+    """Claim the server at ADDRESS manually.
+
+    A manual claim wins over what recipes claim and resolves even when recipes disagree
+    on the instance. Use it for a server whose connector cannot reach DataHub, or one
+    you know is right despite a conflict. `unclaim` removes it.
+    """
+    if bool(instance) == no_instance:
+        raise click.UsageError("Pass exactly one of --instance or --no-instance.")
+    _run_write(lambda graph: claim_server(graph, address, instance, env, platform))
+
+
+@platform_instance.command("unclaim")
+@click.argument("address")
+@click.option(
+    "--platform",
+    help="DataHub platform of the address, e.g. postgres. Needed for a bare host.",
+)
+@upgrade.check_upgrade
+def unclaim_command(address: str, platform: Optional[str]) -> None:
+    """Remove the manual claim at ADDRESS.
+
+    Recipes that use the claim's instance get it back as their own claim; recipes then
+    manage it as usual. Claims made by recipes are left alone: see `release`.
+    """
+    _run_write(lambda graph: unclaim_server(graph, address, platform))

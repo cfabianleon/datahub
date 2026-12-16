@@ -1491,6 +1491,20 @@ datahub platform-instance alias remove pg-lb.prod:5432 --platform postgres
 
 Consumers see an alias once GMS refreshes its claim cache.
 
+`claim` makes a manual claim for a server: for one whose connector cannot reach DataHub, or one
+you know is right while recipes disagree on its instance. A manual claim outranks what recipes
+claim and resolves even when they disagree. `--no-instance` states that the server's datasets have
+no platform instance. Claiming a server a recipe already claimed keeps that recipe on the claim, as
+a claimant when it uses the same instance and as a conflict otherwise. A manual claim for another
+instance has to be removed first. `unclaim` removes a manual claim; the recipes that use its
+instance get it back as their own claim.
+
+```shell
+datahub platform-instance claim pg.internal --platform postgres --instance orders_prod --env PROD
+datahub platform-instance claim pg.internal --platform postgres --no-instance
+datahub platform-instance unclaim pg.internal --platform postgres
+```
+
 ### migrate
 
 The `migrate` group of commands allows you to perform certain kinds of migrations.
