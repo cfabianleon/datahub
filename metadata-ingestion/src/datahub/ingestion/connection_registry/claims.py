@@ -1046,7 +1046,7 @@ def _release_unpresented(
             _record_failure(report, f"retiring {urn}: {e}", e)
 
 
-def _without_pipeline(
+def without_pipeline(
     existing: DataPlatformConnectionInfoClass, pipeline_name: str
 ) -> Optional[DataPlatformConnectionInfoClass]:
     """The claim once ``pipeline_name`` stops presenting it; None if it is not listed."""
@@ -1081,7 +1081,7 @@ def release_pipeline_claim(
         graph,
         urn,
         lambda existing: (
-            _without_pipeline(existing, pipeline_name) if existing else None
+            without_pipeline(existing, pipeline_name) if existing else None
         ),
     )
     if result.error is not None:
@@ -1108,7 +1108,7 @@ def _release_one(
         ):
             return None
         namespace = existing.connectionNamespace
-        return _without_pipeline(existing, pipeline_name)
+        return without_pipeline(existing, pipeline_name)
 
     result = _write_versioned(graph, urn, build)
     released = result.written
