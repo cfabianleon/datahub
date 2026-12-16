@@ -539,3 +539,20 @@ def test_resolve_explains_an_alias_whose_server_resolves_to_nothing() -> None:
 
     assert resolution["claim"]["alias_of"] == _key(_SERVER).urn
     assert "alias of" in resolution["verdict"]
+
+
+def test_list_shows_an_alias_of_a_conflicted_server_as_conflicted() -> None:
+    graph = _FakeGraph()
+    server = _info(_SERVER, "orders_prod")
+    graph.add(server)
+    _alias(graph, "add", _BALANCER, "--to", _SERVER)
+    server.conflicts = [
+        DataPlatformConnectionConflictClass(pipeline="pipeline-b", instance=None)
+    ]
+
+    rows = json.loads(_run(graph, "list", "--conflicted", "--format", "json").output)
+
+    assert {r["namespace"] for r in rows} == {
+        f"postgres://{_SERVER}",
+        f"postgres://{_BALANCER}",
+    }

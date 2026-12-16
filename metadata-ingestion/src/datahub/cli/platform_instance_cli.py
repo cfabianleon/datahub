@@ -3,7 +3,7 @@ instance a consumer (Spark, Tableau, LookML, ...) resolves for an address. Also 
 a pipeline from a claim when its recipe is gone."""
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Callable, Dict, List, Optional
 
 import click
@@ -123,11 +123,16 @@ def list_claims(
     stored = graph.get_platform_instance_claims(include_soft_deleted=include_deleted)
     if stored is None:
         return None
+    by_urn = {claim.urn: claim.info for claim in stored}
     rows = []
     for claim in stored:
         if claim.removed and not include_deleted:
             continue
         row = _claim_row(claim.urn, claim.info, deleted=claim.removed)
+        target = by_urn.get(row.alias_of) if row.alias_of else None
+        if target is not None:
+            # An alias has no conflicts of its own; GMS resolves it in its target's state.
+            row = replace(row, conflicted=is_conflicted(target))
         if platform and row.platform != platform.lower():
             continue
         if claimed_by and claimed_by not in row.claimed_by + list(row.conflicts):
