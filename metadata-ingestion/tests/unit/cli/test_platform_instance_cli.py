@@ -556,6 +556,7 @@ def test_list_shows_an_alias_of_a_conflicted_server_as_conflicted() -> None:
         f"postgres://{_SERVER}",
         f"postgres://{_BALANCER}",
     }
+    assert all(r["disputed"] and r["conflicted"] for r in rows)
 
 
 def _claim(graph: _FakeGraph, *args: str) -> Any:

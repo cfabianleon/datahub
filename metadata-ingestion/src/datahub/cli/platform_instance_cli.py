@@ -135,7 +135,9 @@ def list_claims(
         target = by_urn.get(row.alias_of) if row.alias_of else None
         if target is not None:
             # An alias has no conflicts of its own; GMS resolves it in its target's state.
-            row = replace(row, conflicted=is_conflicted(target))
+            row = replace(
+                row, disputed=is_disputed(target), conflicted=is_conflicted(target)
+            )
         if platform and row.platform != platform.lower():
             continue
         if claimed_by and claimed_by not in row.claimed_by + list(row.conflicts):
